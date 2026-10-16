@@ -40,6 +40,22 @@ export async function migrate(): Promise<void> {
       claimed_by    TEXT
     );
 
+    -- Only used by the sqs job-queue backend (queue/sqs-valkey-backend.ts) —
+    -- SQS has no job-lookup-by-id API of its own, so the app tracks job
+    -- status here instead. Unused (but harmless) under JOB_BACKEND=bullmq,
+    -- which tracks status inside BullMQ/Redis instead.
+    CREATE TABLE IF NOT EXISTS jobs (
+      id            TEXT PRIMARY KEY,
+      type          TEXT NOT NULL,
+      status        TEXT NOT NULL DEFAULT 'queued',
+      payload_json  TEXT NOT NULL,
+      progress_json TEXT,
+      result_json   TEXT,
+      error         TEXT,
+      created_at    TEXT NOT NULL,
+      finished_at   TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS design_templates (
       id                 TEXT PRIMARY KEY,
       name               TEXT NOT NULL,

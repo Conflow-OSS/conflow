@@ -1,5 +1,6 @@
 import { loadEnv } from "../config/load.js";
 import * as bullmqBackend from "./bullmq-backend.js";
+import * as sqsValkeyBackend from "./sqs-valkey-backend.js";
 import type { JobEventHandlers, JobType, JobView } from "./types.js";
 
 export type { JobEventHandlers, JobType, JobView } from "./types.js";
@@ -8,14 +9,14 @@ export type { JobEventHandlers, JobType, JobView } from "./types.js";
  * The queue port. Everything that enqueues or inspects a job goes through
  * here, so the transport underneath (BullMQ/Redis locally, SQS/Valkey on
  * AWS) can differ per `JOB_BACKEND` without touching API routes or worker
- * handlers. The actual transport code lives in `bullmq-backend.ts` / the
- * future `sqs-valkey-backend.ts` — this file just picks one.
+ * handlers. The actual transport code lives in `bullmq-backend.ts` /
+ * `sqs-valkey-backend.ts` — this file just picks one.
  */
 
 function backend() {
   const jobBackend = loadEnv().JOB_BACKEND;
   if (jobBackend === "bullmq") return bullmqBackend;
-  throw new Error(`JOB_BACKEND=${jobBackend} is not implemented yet`);
+  return sqsValkeyBackend;
 }
 
 export async function enqueueJob(

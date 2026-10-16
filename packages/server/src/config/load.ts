@@ -54,3 +54,10 @@ export function requireApiToken(env: Env): string {
   }
   return env.API_TOKEN;
 }
+
+export function requireSqsQueueUrl(env: Env): string {
+  if (!env.SQS_QUEUE_URL) {
+    throw new Error("SQS_QUEUE_URL is required when JOB_BACKEND=sqs");
+  }
+  return env.SQS_QUEUE_URL;
+}

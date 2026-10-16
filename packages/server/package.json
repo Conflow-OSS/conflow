@@ -18,6 +18,8 @@
     "api:dev": "tsx watch src/api/server.ts",
     "worker": "node dist/worker/index.js",
     "worker:dev": "tsx watch src/worker/index.ts",
+    "worker:sqs": "node dist/worker/index-sqs.js",
+    "worker:sqs:dev": "tsx watch src/worker/index-sqs.ts",
     "test": "vitest run"
   },
   "engines": {
@@ -25,6 +27,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1127.0",
+    "@aws-sdk/client-sqs": "^3.1152.0",
     "@content-engine/shared": "*",
     "bullmq": "^5.81.4",
     "commander": "^13.1.0",

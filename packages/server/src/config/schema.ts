@@ -55,6 +55,8 @@ export const EnvSchema = z.object({
   // job queue + worker
   JOB_BACKEND: z.enum(["bullmq", "sqs"]).default("bullmq"),
   REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
+  // Only required when JOB_BACKEND=sqs — see requireSqsQueueUrl() in load.ts.
+  SQS_QUEUE_URL: z.string().url().optional(),
   WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
 
   // image cards

@@ -41,6 +41,9 @@ const {
   deleteDesignTemplate,
   goldenPostsUsingTemplate,
 } = await import("../src/store/design-templates.js");
+const { insertJob, getJob, setJobActive, setJobProgress, setJobCompleted, setJobFailed } = await import(
+  "../src/store/jobs.js"
+);
 
 beforeAll(async () => {
   await migrate();
@@ -550,5 +553,40 @@ describe("design templates", () => {
     await deleteDesignTemplate(template.id);
 
     expect((await getGoldenPost(golden.id))!.design_template_id).toBeNull();
+  });
+});
+
+describe("jobs (sqs backend's status store)", () => {
+  it("tracks a job from queued through active to completed", async () => {
+    const job = await insertJob("generate", { runId: "run-1" });
+    expect(job.status).toBe("queued");
+    expect(job.payload_json).toBe(JSON.stringify({ runId: "run-1" }));
+
+    await setJobActive(job.id);
+    expect((await getJob(job.id))!.status).toBe("active");
+
+    await setJobProgress(job.id, { step: "angles" });
+    expect((await getJob(job.id))!.progress_json).toBe(JSON.stringify({ step: "angles" }));
+
+    await setJobCompleted(job.id, { postsCreated: 3 });
+    const completed = await getJob(job.id);
+    expect(completed!.status).toBe("completed");
+    expect(completed!.result_json).toBe(JSON.stringify({ postsCreated: 3 }));
+    expect(completed!.finished_at).not.toBeNull();
+  });
+
+  it("tracks a job that fails instead of completing", async () => {
+    const job = await insertJob("regenerate", { postId: "post-1" });
+
+    await setJobFailed(job.id, "model exploded");
+
+    const failed = await getJob(job.id);
+    expect(failed!.status).toBe("failed");
+    expect(failed!.error).toBe("model exploded");
+    expect(failed!.finished_at).not.toBeNull();
+  });
+
+  it("returns undefined for a job id that doesn't exist", async () => {
+    expect(await getJob("no-such-job")).toBeUndefined();
   });
 });
