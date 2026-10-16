@@ -1,13 +1,13 @@
 import { Router } from "express";
-import { pingRedis } from "../../queue/queue.js";
+import { pingQueue } from "../../queue/queue.js";
 import { getDb } from "../../store/db.js";
 
 export const healthRouter = Router();
 
 /**
  * Liveness plus a check of each dependency. No auth — a load balancer needs it.
- * `ok` follows the database (reads still work without Redis); `redis` is reported
- * separately so a client can show that generation is unavailable.
+ * `ok` follows the database (reads still work without the queue); `redis` is
+ * reported separately so a client can show that generation is unavailable.
  */
 healthRouter.get("/health", async (_req, res) => {
   let db = "ok";
@@ -17,7 +17,7 @@ healthRouter.get("/health", async (_req, res) => {
     db = "error";
   }
 
-  const redis = (await pingRedis()) ? "ok" : "error";
+  const redis = (await pingQueue()) ? "ok" : "error";
 
   res.status(db === "ok" ? 200 : 503).json({ ok: db === "ok", db, redis });
 });

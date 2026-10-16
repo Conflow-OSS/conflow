@@ -52,7 +52,8 @@ export const EnvSchema = z.object({
   API_CORS_ORIGIN: z.string().min(1).default("*"),
   SSE_MAX_DURATION_MS: z.coerce.number().int().positive().default(60 * 60 * 1000),
 
-  // job queue (BullMQ) + worker
+  // job queue + worker
+  JOB_BACKEND: z.enum(["bullmq", "sqs"]).default("bullmq"),
   REDIS_URL: z.string().min(1).default("redis://localhost:6379"),
   WORKER_CONCURRENCY: z.coerce.number().int().positive().default(1),
 

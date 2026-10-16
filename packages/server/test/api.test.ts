@@ -65,7 +65,7 @@ vi.mock("../src/queue/queue.js", () => ({
   enqueueJob: (...args: [string]) => enqueueJob(...args),
   readJob: (...args: [string]) => readJob(...args),
   subscribeToJob: (...args: [string, JobEventHandlers]) => subscribeToJob(...args),
-  pingRedis: async () => true,
+  pingQueue: async () => true,
 }));
 
 const { createApp } = await import("../src/api/app.js");
