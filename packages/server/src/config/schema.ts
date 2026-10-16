@@ -34,6 +34,13 @@ export const EnvSchema = z.object({
   // database (Postgres + pgvector)
   DATABASE_URL: z.string().min(1).default("postgres://postgres:postgres@localhost:5432/content_engine"),
   DB_POOL_MAX: z.coerce.number().int().positive().default(10),
+  // Seconds an idle connection sits unused before postgres.js closes it.
+  // Without this, a connection stays open forever once opened — fine
+  // locally, but it means the app never releases connections back even
+  // during genuinely idle stretches, which matters once something in front
+  // of Postgres (RDS Proxy, PgBouncer) is trying to multiplex a limited
+  // number of backend connections across many client-side pools like this one.
+  DB_IDLE_TIMEOUT: z.coerce.number().int().positive().default(30),
 
   // paths / runtime
   EXPORT_DIR: z.string().min(1).default("./data/exports"),

@@ -17,6 +17,7 @@ export function getDb(): Sql {
     const env = loadEnv();
     sql = postgres(env.DATABASE_URL, {
       max: env.DB_POOL_MAX,
+      idle_timeout: env.DB_IDLE_TIMEOUT,
       // migrate() is idempotent CREATE/ALTER ... IF NOT EXISTS, run on every
       // process boot — Postgres logs a NOTICE for each no-op, which is just
       // noise here, not a warning worth surfacing the way logger.warn is.
