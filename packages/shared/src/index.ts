@@ -59,6 +59,10 @@ export interface RunRow {
   /** When the current attempt last renewed its claim — a lease, not a held
    *  lock. Null until a run is first claimed. See pipeline/run.ts. */
   claimed_at: string | null;
+  /** A random token unique to the current claiming attempt — lets a stray
+   *  heartbeat from an attempt that's since lost the claim tell it's no
+   *  longer the owner, instead of blindly renewing someone else's claim. */
+  claimed_by: string | null;
 }
 
 export interface TopicRow {

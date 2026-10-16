@@ -256,3 +256,69 @@ describe("a run another attempt is actively working", () => {
     expect(callCounts.angles + callCounts.lessons + callCounts.posts).toBe(0);
   });
 });
+
+describe("a run whose claim gets stolen mid-processing", () => {
+  it("stops at the next checkpoint instead of continuing, and never marks the run failed", async () => {
+    const run = await insertRun({
+      flow: "matrix",
+      config: { topicCount: 1, anglesPerTopic: 1, postsPerAngle: 2 },
+      input_kind: "topic_list",
+      input_text: "graceful shutdown",
+      status: "queued",
+    });
+
+    const sql = getDb();
+
+    // A model that behaves exactly like makeFakeModel()'s, except: right
+    // after generating the FIRST of the two posts, it simulates another
+    // attempt winning a reclaim mid-batch — directly flipping claimed_by to
+    // a token this attempt doesn't hold. The second post's checkpoint
+    // (inside generateAndPersistLessons's loop) should then see it no
+    // longer owns the claim and stop before ever calling the model again.
+    const stealingModel: ContentModel = {
+      channel: "vertex",
+      model: "fake-glm",
+      async generate({ user }: GenerateArgs) {
+        const count = Number(user.match(/exactly (\d+)/)?.[1] ?? "2");
+        if (user.includes("distinct angles")) {
+          callCounts.angles++;
+          return { text: tagList("angle", count), channel: "vertex", model: "fake-glm" };
+        }
+        if (user.includes("distinct lessons")) {
+          callCounts.lessons++;
+          return { text: tagList("lesson", count), channel: "vertex", model: "fake-glm" };
+        }
+
+        callCounts.posts++;
+        if (callCounts.posts === 1) {
+          await sql`
+            UPDATE runs SET claimed_by = 'a-different-attempt', claimed_at = ${new Date().toISOString()}
+            WHERE id = ${run.id}
+          `;
+        }
+        const body = `generated body ${callCounts.posts} ${"word ".repeat(200)}`.trim();
+        const summary = `summary ${callCounts.posts}`;
+        return {
+          text:
+            `<post><format>long</format><hook_style>questions</hook_style>` +
+            `<topic_angle>angle 1</topic_angle><body>${body}</body>` +
+            `<char_count>${body.length}</char_count>` +
+            `<summary>${summary}</summary><summary_char_count>${summary.length}</summary_char_count></post>`,
+          channel: "vertex",
+          model: "fake-glm",
+        };
+      },
+    };
+
+    const result = await runGenerationForRun(run, stealingModel);
+
+    // Stopped after the first post — the second never got a chance to start.
+    expect(callCounts.posts).toBe(1);
+    expect(result.postsCreated).toBe(1);
+
+    const finalRun = await getRun(run.id);
+    expect(finalRun!.status).not.toBe("failed"); // the real owner is still working it
+    expect(finalRun!.status).toBe("running");
+    expect(finalRun!.claimed_by).toBe("a-different-attempt"); // untouched by this attempt's abort
+  });
+});

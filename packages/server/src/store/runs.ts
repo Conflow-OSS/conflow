@@ -23,6 +23,7 @@ const COLUMN_NAMES = [
   "progress_json",
   "slots_json",
   "claimed_at",
+  "claimed_by",
 ] as const;
 
 export async function insertRun(r: NewRun): Promise<RunRow> {
@@ -39,6 +40,7 @@ export async function insertRun(r: NewRun): Promise<RunRow> {
     progress_json: null,
     slots_json: null,
     claimed_at: null,
+    claimed_by: null,
   };
 
   const sql = getDb();
@@ -90,17 +92,18 @@ export async function setRunSlots(id: string, slotsJson: string): Promise<void> 
  * Atomically claims a run for processing — no held connection, no session-scoped
  * lock. A run is claimable if it's queued/failed, or if it's "running" but its
  * claim has gone stale (the previous attempt presumably died without finishing).
- * Returns the freshly-claimed row, or undefined if another attempt already
- * owns it. See pipeline/run.ts's runGenerationForRun for how the lease is
- * renewed while work is in progress.
+ * `claimToken` is a random value unique to this attempt (see pipeline/run.ts) —
+ * stamped onto the row so a later stray renewal from an attempt that's since
+ * lost the claim can tell it's no longer the owner. Returns the freshly-claimed
+ * row, or undefined if another attempt already owns it.
  */
-export async function claimRun(id: string, staleMs: number): Promise<RunRow | undefined> {
+export async function claimRun(id: string, staleMs: number, claimToken: string): Promise<RunRow | undefined> {
   const sql = getDb();
   const now = new Date().toISOString();
   const staleCutoff = new Date(Date.now() - staleMs).toISOString();
 
   const [row] = await sql<RunRow[]>`
-    UPDATE runs SET status = 'running', claimed_at = ${now}
+    UPDATE runs SET status = 'running', claimed_at = ${now}, claimed_by = ${claimToken}
     WHERE id = ${id}
       AND (status IN ('queued', 'failed')
            OR (status = 'running' AND (claimed_at IS NULL OR claimed_at < ${staleCutoff})))
@@ -109,10 +112,29 @@ export async function claimRun(id: string, staleMs: number): Promise<RunRow | un
   return row;
 }
 
-/** Refreshes a held claim's lease — call periodically while a run is actively
- *  being processed, or another attempt may treat it as abandoned and reclaim
- *  it once the staleness window passes. */
-export async function renewRunClaim(id: string): Promise<void> {
+/**
+ * Refreshes a held claim's lease — call periodically while a run is actively
+ * being processed, or another attempt may treat it as abandoned and reclaim
+ * it once the staleness window passes. Only renews if `claimToken` still
+ * matches the row's `claimed_by` — returns false (and renews nothing) if
+ * someone else has since claimed the run out from under this attempt, so the
+ * caller can tell renewal genuinely failed rather than just erroring.
+ */
+export async function renewRunClaim(id: string, claimToken: string): Promise<boolean> {
   const sql = getDb();
-  await sql`UPDATE runs SET claimed_at = ${new Date().toISOString()} WHERE id = ${id}`;
+  const result = await sql`
+    UPDATE runs SET claimed_at = ${new Date().toISOString()}
+    WHERE id = ${id} AND claimed_by = ${claimToken}
+  `;
+  return result.count > 0;
+}
+
+/** A fresh, authoritative check — does `claimToken` still own this run right
+ *  now? Used at checkpoints before starting the next expensive step, so an
+ *  attempt that's lost its claim stops promptly instead of continuing to
+ *  burn model calls on a run another attempt now owns. */
+export async function isRunClaimedBy(id: string, claimToken: string): Promise<boolean> {
+  const sql = getDb();
+  const [row] = await sql<[{ claimed_by: string | null }]>`SELECT claimed_by FROM runs WHERE id = ${id}`;
+  return row?.claimed_by === claimToken;
 }

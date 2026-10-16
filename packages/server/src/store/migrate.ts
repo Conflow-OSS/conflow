@@ -36,7 +36,8 @@ export async function migrate(): Promise<void> {
       error         TEXT,
       progress_json TEXT,
       slots_json    TEXT,
-      claimed_at    TEXT
+      claimed_at    TEXT,
+      claimed_by    TEXT
     );
 
     CREATE TABLE IF NOT EXISTS design_templates (
@@ -132,6 +133,12 @@ export async function migrate(): Promise<void> {
     -- claimed_at: replaces the old session-scoped advisory lock with a lease
     -- a run is claimed/renewed into. See pipeline/run.ts's claimRun().
     ALTER TABLE runs ADD COLUMN IF NOT EXISTS claimed_at TEXT;
+
+    -- claimed_by: a per-attempt random token, so a stray heartbeat from an
+    -- attempt that's since lost the claim can tell it no longer owns it
+    -- (claimed_by won't match anymore) instead of blindly renewing someone
+    -- else's claim. See pipeline/run.ts's assertStillClaimed().
+    ALTER TABLE runs ADD COLUMN IF NOT EXISTS claimed_by TEXT;
   `);
 
   const [row] = await sql<{ value: string }[]>`SELECT value FROM meta WHERE key = 'embed_dim'`;

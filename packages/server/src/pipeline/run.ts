@@ -4,10 +4,19 @@ import { embedDocuments } from "../embeddings/voyage.js";
 import type { ContentModel } from "../models/types.js";
 import { listGoldenPosts } from "../store/golden-posts.js";
 import { countByStatus, insertPost, listPostsByTopic } from "../store/posts.js";
-import { claimRun, insertRun, renewRunClaim, setRunProgress, setRunSlots, setRunStatus } from "../store/runs.js";
+import {
+  claimRun,
+  insertRun,
+  isRunClaimedBy,
+  renewRunClaim,
+  setRunProgress,
+  setRunSlots,
+  setRunStatus,
+} from "../store/runs.js";
 import { insertTopic, listTopicsByRun, setTopicLessons } from "../store/topics.js";
 import type { GoldenPostRow, RunRow, TopicRow } from "../store/types.js";
 import { nearestLedgerMatch, upsertEmbedding } from "../store/vec.js";
+import { newId } from "../util/ids.js";
 import { logger } from "../util/logger.js";
 import { type EmbeddedPost, findDuplicate, loadEmbeddingsForPosts } from "./dedup.js";
 import { expandAngleIntoLessons, expandStoryIntoTopics, expandTopicIntoAngles } from "./expand.js";
@@ -147,6 +156,34 @@ const STALE_CLAIM_MS = 10 * 60 * 1000;
 const CLAIM_HEARTBEAT_MS = 60 * 1000;
 
 /**
+ * Thrown when a checkpoint notices this attempt no longer owns the run's
+ * claim — caught specially so the run is left alone (not marked "failed")
+ * when this happens; another attempt already owns it. See
+ * assertStillClaimed() and its call sites in runMatrixLoop /
+ * generateAndPersistLessons.
+ */
+class ClaimLostError extends Error {
+  constructor(runId: string) {
+    super(`lost the claim on run ${runId} to another attempt`);
+    this.name = "ClaimLostError";
+  }
+}
+
+/**
+ * The checkpoint itself: call before starting the next expensive step (an
+ * angle-expansion call, a lesson-expansion call, generating one post). A
+ * fresh, authoritative DB read rather than a cached flag — simpler (one
+ * source of truth: the row itself) and gives a tight bound on wasted work,
+ * since it catches a lost claim at the very next checkpoint rather than
+ * waiting for the next heartbeat tick.
+ */
+async function assertStillClaimed(runId: string, claimToken: string): Promise<void> {
+  if (!(await isRunClaimedBy(runId, claimToken))) {
+    throw new ClaimLostError(runId);
+  }
+}
+
+/**
  * Execute a generation run whose row already exists. Both the CLI (right after
  * creating the row) and the queue worker (picking up a queued row) call this.
  * Moves the run through running → completed / failed and reports progress.
@@ -170,6 +207,18 @@ const CLAIM_HEARTBEAT_MS = 60 * 1000;
  *     (RDS Proxy, PgBouncer) and identical regardless of which job queue
  *     (BullMQ or SQS) redelivered the message. A periodic heartbeat renews
  *     the claim for as long as this attempt is actually still working.
+ *
+ * If this attempt *does* lose its claim — the heartbeat couldn't renew it,
+ * meaning another attempt's claimRun() won it back after this one looked
+ * stale — it doesn't just keep going regardless. assertStillClaimed()
+ * checkpoints inside runMatrixLoop/generateAndPersistLessons notice at the
+ * next opportunity (before starting the next angle/lesson/post-generation
+ * step) and throw ClaimLostError, caught here and treated as a clean stop:
+ * logged, summarized, returned — never marked "failed". Marking it failed
+ * would be wrong and actively harmful, since another attempt is legitimately
+ * `running` it at that exact moment; stomping that would race the real
+ * owner's own status writes.
+ *
  * Within a single, claim-holding attempt, runMatrixLoop/generateAndPersistLessons
  * also resume from whatever's already in the DB (existing topics, lessons,
  * posts) rather than redoing it — see their own comments.
@@ -187,20 +236,37 @@ export async function runGenerationForRun(
     return summarizeRun(run.id);
   }
 
-  const claimed = await claimRun(run.id, STALE_CLAIM_MS);
+  const claimToken = newId();
+  const claimed = await claimRun(run.id, STALE_CLAIM_MS, claimToken);
   if (!claimed) {
     logger.warn("another attempt already holds a live claim — stepping aside", { runId: run.id });
     return summarizeRun(run.id);
   }
 
   const heartbeat = setInterval(() => {
-    renewRunClaim(run.id).catch((error) => {
-      logger.warn("failed to renew run claim", { runId: run.id, error: String(error) });
-    });
+    renewRunClaim(run.id, claimToken)
+      .then((renewed) => {
+        if (!renewed) {
+          // Just a log here — the actual abort happens at the next
+          // checkpoint's assertStillClaimed() call, not from this timer.
+          logger.warn("lost the claim on this run — will abort at the next checkpoint", { runId: run.id });
+        }
+      })
+      .catch((error) => {
+        logger.warn("failed to renew run claim", { runId: run.id, error: String(error) });
+      });
   }, CLAIM_HEARTBEAT_MS);
 
   try {
-    return await runGenerationLocked(claimed, model, onProgress);
+    return await runGenerationLocked(claimed, model, claimToken, onProgress);
+  } catch (error) {
+    if (error instanceof ClaimLostError) {
+      logger.info("run aborted at a checkpoint — another attempt now owns it, not marking as failed", {
+        runId: run.id,
+      });
+      return summarizeRun(run.id);
+    }
+    throw error;
   } finally {
     clearInterval(heartbeat);
   }
@@ -209,6 +275,7 @@ export async function runGenerationForRun(
 async function runGenerationLocked(
   run: RunRow,
   model: ContentModel,
+  claimToken: string,
   onProgress?: ProgressReporter,
 ): Promise<MatrixRunResult> {
   const config = parseRunConfig(run.config_json);
@@ -241,6 +308,7 @@ async function runGenerationLocked(
       report,
       anglesPerTopic: config.anglesPerTopic,
       postsPerAngle: config.postsPerAngle,
+      claimToken,
     });
 
     const result = await summarizeRun(run.id);
@@ -252,6 +320,11 @@ async function runGenerationLocked(
     });
     return result;
   } catch (error) {
+    if (error instanceof ClaimLostError) {
+      // Deliberately not marked "failed" — propagate up to
+      // runGenerationForRun, which treats this as a clean stop, not an error.
+      throw error;
+    }
     const message = error instanceof Error ? error.message : String(error);
     await setRunStatus(run.id, "failed", message);
     logger.error("generation run failed", { runId: run.id, error: message });
@@ -282,8 +355,9 @@ async function runMatrixLoop(input: {
   report: ProgressReporter;
   anglesPerTopic: number;
   postsPerAngle: number;
+  claimToken: string;
 }): Promise<void> {
-  const { run, baseTopics, model, sourceFacts, report, anglesPerTopic, postsPerAngle } = input;
+  const { run, baseTopics, model, sourceFacts, report, anglesPerTopic, postsPerAngle, claimToken } = input;
 
   const postsExpected = baseTopics.length * anglesPerTopic * postsPerAngle;
 
@@ -317,6 +391,9 @@ async function runMatrixLoop(input: {
   }
 
   for (let baseIndex = 0; baseIndex < baseTopics.length; baseIndex++) {
+    // Checkpoint: before the (possibly model-calling) angle expansion below.
+    await assertStillClaimed(run.id, claimToken);
+
     const baseTopic = baseTopics[baseIndex]!;
     const existingForBase = (topicsByBaseIndex.get(baseIndex) ?? []).sort(
       (a, b) => a.angle_index - b.angle_index,
@@ -336,6 +413,9 @@ async function runMatrixLoop(input: {
     }
 
     for (let angleIndex = 0; angleIndex < angles.length; angleIndex++) {
+      // Checkpoint: before the (possibly model-calling) lesson expansion below.
+      await assertStillClaimed(run.id, claimToken);
+
       const angle = angles[angleIndex]!;
       const topicRow =
         existingForBase.find((topic) => topic.angle_index === angleIndex) ??
@@ -369,6 +449,7 @@ async function runMatrixLoop(input: {
         sourceFacts,
         model,
         goldenPosts,
+        claimToken,
       });
 
       const progressSoFar = await summarizeRun(run.id);
@@ -386,19 +467,29 @@ async function runMatrixLoop(input: {
 /**
  * Resumable at the post level: a variant_index that already has a stored post
  * is left alone, so an interrupted-and-retried angle only generates whatever
- * was actually missing. Known gap, deliberately not closed here: the run-level
- * claim (runGenerationForRun's claimRun() + its renewal heartbeat) is what
- * actually makes this safe — as long as the claim stays live, there is only
- * ever one execution deciding which variant_index values are missing. It
- * relies on the heartbeat actually renewing on schedule; if this attempt goes
- * unresponsive for longer than STALE_CLAIM_MS (a long GC pause, the process
- * being suspended) while mid-flight on a model call that doesn't touch the
- * DB, another attempt could claim the run and start working before this one
- * notices and stops. There's no DB constraint on (topic_id, variant_index) as
- * a second line of defense against that narrow case, because posts' regenerate
- * path legitimately reuses the same pair for a replacement row — closing it
- * fully means changing regenerate to free the pair before writing the
- * replacement, not after, which is a separate, riskier change left for later.
+ * was actually missing.
+ *
+ * Narrower residual gap than before, deliberately not closed further here:
+ * the per-post assertStillClaimed() checkpoint below only runs *between*
+ * iterations of the missingIndexes loop — it can't interrupt a generatePost()
+ * call that's already in flight. So if this attempt loses its claim while
+ * mid-flight on one specific model call, that one call's cost is sunk (wasted
+ * — the LLM call completes, but its result may get discarded if the DB write
+ * right after it also loses the race, see below), but no *further* calls
+ * start once the next checkpoint notices. That's a real improvement over the
+ * old all-or-nothing version of this gap (where the entire rest of the
+ * angle — every remaining post — could run before anything noticed), not a
+ * full close of it. Closing it completely would mean cancelling the in-flight
+ * call itself via an AbortSignal (deliberately not done — see the
+ * conversation this shipped from, "Level 2", left for later if it's ever
+ * worth the extra plumbing into the model-calling layer).
+ *
+ * There's still no DB constraint on (topic_id, variant_index) as a second
+ * line of defense against the single in-flight call racing a reclaim,
+ * because posts' regenerate path legitimately reuses the same pair for a
+ * replacement row — closing that fully means changing regenerate to free the
+ * pair before writing the replacement, not after, a separate, riskier change
+ * left for later.
  */
 async function generateAndPersistLessons(input: {
   runId: string;
@@ -410,6 +501,7 @@ async function generateAndPersistLessons(input: {
   sourceFacts?: string;
   model: ContentModel;
   goldenPosts: GoldenPostRow[];
+  claimToken: string;
 }): Promise<void> {
   const env = loadEnv();
 
@@ -430,9 +522,28 @@ async function generateAndPersistLessons(input: {
   // Phase 1 — one post per missing lesson. Every lesson under this angle is
   // still passed as context (not just the missing ones), so a post generated
   // now still stays off a sibling that was written in an earlier attempt.
+  //
+  // A lost claim is caught HERE, not let through directly — breaking out of
+  // the loop while remembering to re-throw after Phase 2, rather than
+  // propagating immediately. Letting it propagate immediately would skip
+  // Phase 2 entirely, discarding any posts already generated earlier in
+  // this very batch — exactly the already-sunk-cost work Phase 2's own
+  // comment below says is worth keeping.
   const generatedVariants: Array<{ variant: GeneratedPost; slot: PostSlot; lesson: string; variantIndex: number }> =
     [];
+  let claimLostDuringGeneration = false;
   for (const variantIndex of missingIndexes) {
+    // Checkpoint: before each individual (model-calling) post generation —
+    // the most frequent and expensive step, so this is where most of the
+    // benefit of checking at all comes from.
+    try {
+      await assertStillClaimed(input.runId, input.claimToken);
+    } catch (error) {
+      if (!(error instanceof ClaimLostError)) throw error;
+      claimLostDuringGeneration = true;
+      break;
+    }
+
     const lesson = input.lessons[variantIndex]!;
     const slot = input.slots[variantIndex]!;
     const otherLessons = input.lessons.filter((_, index) => index !== variantIndex);
@@ -460,6 +571,18 @@ async function generateAndPersistLessons(input: {
   // Phase 2 — embed the newly generated ones, seed sibling context with
   // whatever this topic already had stored (from an earlier, interrupted
   // attempt), then dedup-check and store each new variant in order.
+  //
+  // Deliberately NOT checked at each iteration here, unlike Phase 1: these
+  // posts are already generated — the expensive, abortable work is done.
+  // Storing them is strictly useful even if the claim was lost partway
+  // through this batch, since it saves whoever takes over next from
+  // redoing this exact LLM work (the variant_index check at the top of this
+  // function would otherwise treat it as still missing).
+  //
+  // Runs even if claimLostDuringGeneration — generatedVariants may just be
+  // empty (if the claim was lost before even the first post), in which case
+  // this is a cheap no-op. embedDocuments([]) specifically needs to tolerate
+  // an empty batch for that case.
   const embeddings = await embedDocuments(generatedVariants.map((g) => g.variant.parsed.body));
   const storedSiblingEmbeddings: EmbeddedPost[] = await loadEmbeddingsForPosts(
     existingPosts.map((post) => post.id),
@@ -523,5 +646,15 @@ async function generateAndPersistLessons(input: {
       format: slot.format,
       status,
     });
+  }
+
+  // Only now, after whatever was already generated has been safely
+  // persisted, propagate the abort — runMatrixLoop's checkpoint on its next
+  // loop iteration would also catch this, but there is no next iteration to
+  // reach otherwise: this throw is what actually stops the angle/topic loop
+  // from moving on to work that was never going to be checked again before
+  // this function returned.
+  if (claimLostDuringGeneration) {
+    throw new ClaimLostError(input.runId);
   }
 }
