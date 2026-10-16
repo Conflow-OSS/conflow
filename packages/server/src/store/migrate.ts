@@ -35,7 +35,8 @@ export async function migrate(): Promise<void> {
       job_id        TEXT,
       error         TEXT,
       progress_json TEXT,
-      slots_json    TEXT
+      slots_json    TEXT,
+      claimed_at    TEXT
     );
 
     CREATE TABLE IF NOT EXISTS design_templates (
@@ -127,6 +128,10 @@ export async function migrate(): Promise<void> {
     -- in real databases — same reason as the ADD COLUMNs above.
     ALTER TABLE runs ADD COLUMN IF NOT EXISTS slots_json TEXT;
     ALTER TABLE topics ADD COLUMN IF NOT EXISTS lessons_json TEXT;
+
+    -- claimed_at: replaces the old session-scoped advisory lock with a lease
+    -- a run is claimed/renewed into. See pipeline/run.ts's claimRun().
+    ALTER TABLE runs ADD COLUMN IF NOT EXISTS claimed_at TEXT;
   `);
 
   const [row] = await sql<{ value: string }[]>`SELECT value FROM meta WHERE key = 'embed_dim'`;

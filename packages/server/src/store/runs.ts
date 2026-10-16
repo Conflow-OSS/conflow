@@ -22,6 +22,7 @@ const COLUMN_NAMES = [
   "error",
   "progress_json",
   "slots_json",
+  "claimed_at",
 ] as const;
 
 export async function insertRun(r: NewRun): Promise<RunRow> {
@@ -37,6 +38,7 @@ export async function insertRun(r: NewRun): Promise<RunRow> {
     error: null,
     progress_json: null,
     slots_json: null,
+    claimed_at: null,
   };
 
   const sql = getDb();
@@ -82,4 +84,35 @@ export async function setRunProgress(id: string, progress: unknown): Promise<voi
 export async function setRunSlots(id: string, slotsJson: string): Promise<void> {
   const sql = getDb();
   await sql`UPDATE runs SET slots_json = ${slotsJson} WHERE id = ${id}`;
+}
+
+/**
+ * Atomically claims a run for processing — no held connection, no session-scoped
+ * lock. A run is claimable if it's queued/failed, or if it's "running" but its
+ * claim has gone stale (the previous attempt presumably died without finishing).
+ * Returns the freshly-claimed row, or undefined if another attempt already
+ * owns it. See pipeline/run.ts's runGenerationForRun for how the lease is
+ * renewed while work is in progress.
+ */
+export async function claimRun(id: string, staleMs: number): Promise<RunRow | undefined> {
+  const sql = getDb();
+  const now = new Date().toISOString();
+  const staleCutoff = new Date(Date.now() - staleMs).toISOString();
+
+  const [row] = await sql<RunRow[]>`
+    UPDATE runs SET status = 'running', claimed_at = ${now}
+    WHERE id = ${id}
+      AND (status IN ('queued', 'failed')
+           OR (status = 'running' AND (claimed_at IS NULL OR claimed_at < ${staleCutoff})))
+    RETURNING *
+  `;
+  return row;
+}
+
+/** Refreshes a held claim's lease — call periodically while a run is actively
+ *  being processed, or another attempt may treat it as abandoned and reclaim
+ *  it once the staleness window passes. */
+export async function renewRunClaim(id: string): Promise<void> {
+  const sql = getDb();
+  await sql`UPDATE runs SET claimed_at = ${new Date().toISOString()} WHERE id = ${id}`;
 }

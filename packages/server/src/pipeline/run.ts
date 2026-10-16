@@ -2,10 +2,9 @@ import { readFileSync } from "node:fs";
 import { loadEnv } from "../config/load.js";
 import { embedDocuments } from "../embeddings/voyage.js";
 import type { ContentModel } from "../models/types.js";
-import { getDb } from "../store/db.js";
 import { listGoldenPosts } from "../store/golden-posts.js";
 import { countByStatus, insertPost, listPostsByTopic } from "../store/posts.js";
-import { insertRun, setRunProgress, setRunSlots, setRunStatus } from "../store/runs.js";
+import { claimRun, insertRun, renewRunClaim, setRunProgress, setRunSlots, setRunStatus } from "../store/runs.js";
 import { insertTopic, listTopicsByRun, setTopicLessons } from "../store/topics.js";
 import type { GoldenPostRow, RunRow, TopicRow } from "../store/types.js";
 import { nearestLedgerMatch, upsertEmbedding } from "../store/vec.js";
@@ -135,14 +134,26 @@ export async function runCaseStudyFlow(
   return runGenerationForRun(run, model);
 }
 
+/** How long a run's claim can go unrenewed before another attempt may treat
+ *  it as abandoned and take over. Generous on purpose — the same reasoning
+ *  as worker/index.ts's BullMQ lockDuration: a long-running process's own
+ *  timers (including the heartbeat below) can fall behind for a while
+ *  without the process actually being dead. */
+const STALE_CLAIM_MS = 10 * 60 * 1000;
+
+/** How often an active attempt refreshes its claim while processing. Comfortably
+ *  more frequent than STALE_CLAIM_MS needs, so a single slow tick never causes
+ *  a false reclaim. */
+const CLAIM_HEARTBEAT_MS = 60 * 1000;
+
 /**
  * Execute a generation run whose row already exists. Both the CLI (right after
  * creating the row) and the queue worker (picking up a queued row) call this.
  * Moves the run through running → completed / failed and reports progress.
  *
  * Safe to call more than once for the same run — a redelivered queue job (a
- * stalled lock, a Spot interruption) lands here too. Two guards make that
- * safe instead of wasteful:
+ * stalled BullMQ lock, an SQS redelivery, a Spot interruption) lands here too.
+ * Two guards make that safe instead of wasteful:
  *   - if the run already reached "completed", this is a no-op — deliberately
  *     NOT true for "failed" too: a run can fail for a transient reason (a
  *     network blip that exhausted its retries, say), and failed runs aren't
@@ -151,11 +162,15 @@ export async function runCaseStudyFlow(
  *     run automatically, but if anything ever does (a future retry action, a
  *     human re-enqueueing it by hand), it must actually resume, not silently
  *     no-op forever.
- *   - a Postgres advisory lock keyed on the run id makes sure only one
- *     attempt is actually doing work at a time; a second attempt that
- *     arrives while the first is still running backs off immediately rather
- *     than racing it.
- * Within a single, lock-holding attempt, runMatrixLoop/generateAndPersistLessons
+ *   - claimRun() atomically marks the run "running" only if nothing else
+ *     currently holds a live claim on it — a second attempt that arrives
+ *     while the first is still working backs off immediately rather than
+ *     racing it. Unlike a session-scoped advisory lock, this needs no held
+ *     connection: it's a single UPDATE, safe under any connection pooler
+ *     (RDS Proxy, PgBouncer) and identical regardless of which job queue
+ *     (BullMQ or SQS) redelivered the message. A periodic heartbeat renews
+ *     the claim for as long as this attempt is actually still working.
+ * Within a single, claim-holding attempt, runMatrixLoop/generateAndPersistLessons
  * also resume from whatever's already in the DB (existing topics, lessons,
  * posts) rather than redoing it — see their own comments.
  */
@@ -172,23 +187,22 @@ export async function runGenerationForRun(
     return summarizeRun(run.id);
   }
 
-  const reserved = await getDb().reserve();
-  try {
-    const [{ locked }] = await reserved<[{ locked: boolean }]>`
-      SELECT pg_try_advisory_lock(hashtext(${run.id})::bigint) AS locked
-    `;
-    if (!locked) {
-      logger.warn("another attempt is already working this run — stepping aside", { runId: run.id });
-      return summarizeRun(run.id);
-    }
+  const claimed = await claimRun(run.id, STALE_CLAIM_MS);
+  if (!claimed) {
+    logger.warn("another attempt already holds a live claim — stepping aside", { runId: run.id });
+    return summarizeRun(run.id);
+  }
 
-    try {
-      return await runGenerationLocked(run, model, onProgress);
-    } finally {
-      await reserved`SELECT pg_advisory_unlock(hashtext(${run.id})::bigint)`;
-    }
+  const heartbeat = setInterval(() => {
+    renewRunClaim(run.id).catch((error) => {
+      logger.warn("failed to renew run claim", { runId: run.id, error: String(error) });
+    });
+  }, CLAIM_HEARTBEAT_MS);
+
+  try {
+    return await runGenerationLocked(claimed, model, onProgress);
   } finally {
-    reserved.release();
+    clearInterval(heartbeat);
   }
 }
 
@@ -204,8 +218,8 @@ async function runGenerationLocked(
     if (onProgress) await onProgress(progress);
   };
 
-  await setRunStatus(run.id, "running");
-
+  // No setRunStatus(run.id, "running") here — claimRun() already set it as
+  // part of the atomic claim above.
   try {
     const story = run.input_text ?? "";
     let baseTopics: string[];
@@ -372,21 +386,19 @@ async function runMatrixLoop(input: {
 /**
  * Resumable at the post level: a variant_index that already has a stored post
  * is left alone, so an interrupted-and-retried angle only generates whatever
- * was actually missing. Known gap, deliberately not closed here: the
- * run-level advisory lock (runGenerationForRun) is what actually makes this
- * safe — as long as it's held, there is only ever one execution deciding
- * which variant_index values are missing. It relies on that lock's session
- * staying alive for as long as the code believes it holds it; if the
- * specific DB connection holding the lock were to drop (not the whole worker
- * process — just that one connection) while this function is mid-flight on a
- * model call that doesn't touch the DB, Postgres releases the lock
- * immediately, and a second attempt could start working before the first
- * notices and stops. There's no DB constraint on (topic_id, variant_index)
- * as a second line of defense against that narrow case, because posts'
- * regenerate path legitimately reuses the same pair for a replacement row —
- * closing it fully means changing regenerate to free the pair before writing
- * the replacement, not after, which is a separate, riskier change left for
- * later.
+ * was actually missing. Known gap, deliberately not closed here: the run-level
+ * claim (runGenerationForRun's claimRun() + its renewal heartbeat) is what
+ * actually makes this safe — as long as the claim stays live, there is only
+ * ever one execution deciding which variant_index values are missing. It
+ * relies on the heartbeat actually renewing on schedule; if this attempt goes
+ * unresponsive for longer than STALE_CLAIM_MS (a long GC pause, the process
+ * being suspended) while mid-flight on a model call that doesn't touch the
+ * DB, another attempt could claim the run and start working before this one
+ * notices and stops. There's no DB constraint on (topic_id, variant_index) as
+ * a second line of defense against that narrow case, because posts' regenerate
+ * path legitimately reuses the same pair for a replacement row — closing it
+ * fully means changing regenerate to free the pair before writing the
+ * replacement, not after, which is a separate, riskier change left for later.
  */
 async function generateAndPersistLessons(input: {
   runId: string;

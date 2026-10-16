@@ -56,6 +56,9 @@ export interface RunRow {
   error: string | null;
   progress_json: string | null;
   slots_json: string | null;
+  /** When the current attempt last renewed its claim — a lease, not a held
+   *  lock. Null until a run is first claimed. See pipeline/run.ts. */
+  claimed_at: string | null;
 }
 
 export interface TopicRow {

@@ -152,8 +152,11 @@ describe("resuming an interrupted run", () => {
 
     // Force it through the "resume" path again even though it already
     // finished, bypassing the completed/failed short-circuit on purpose —
-    // the slot plan must come back identical, not reshuffled.
-    await setRunStatus(run.id, "running");
+    // the slot plan must come back identical, not reshuffled. claimed_at
+    // has to be backdated too, not just status — claimRun() only reclaims a
+    // "running" row whose claim has actually gone stale.
+    const sql = getDb();
+    await sql`UPDATE runs SET status = 'running', claimed_at = ${new Date(0).toISOString()} WHERE id = ${run.id}`;
     const reRun = await getRun(run.id);
     await runGenerationForRun(reRun!, makeFakeModel());
 
@@ -233,7 +236,7 @@ describe("a run that already finished", () => {
 });
 
 describe("a run another attempt is actively working", () => {
-  it("backs off immediately instead of racing the lock holder", async () => {
+  it("backs off immediately instead of racing the claim holder", async () => {
     const run = await insertRun({
       flow: "matrix",
       config: { topicCount: 1, anglesPerTopic: 1, postsPerAngle: 2 },
@@ -242,20 +245,14 @@ describe("a run another attempt is actively working", () => {
       status: "running",
     });
 
+    // Simulate another attempt actively holding a live (non-stale) claim —
+    // claimed_at just now, well inside the staleness window.
     const sql = getDb();
-    const reserved = await sql.reserve();
-    const [{ locked }] = await reserved<[{ locked: boolean }]>`
-      SELECT pg_try_advisory_lock(hashtext(${run.id})::bigint) AS locked
-    `;
-    expect(locked).toBe(true);
+    await sql`UPDATE runs SET status = 'running', claimed_at = ${new Date().toISOString()} WHERE id = ${run.id}`;
+    const claimedRun = await getRun(run.id);
 
-    try {
-      const result = await runGenerationForRun(run, makeFakeModel());
-      expect(result.postsCreated).toBe(0); // nothing stored yet — the real holder hasn't written anything
-      expect(callCounts.angles + callCounts.lessons + callCounts.posts).toBe(0);
-    } finally {
-      await reserved`SELECT pg_advisory_unlock(hashtext(${run.id})::bigint)`;
-      reserved.release();
-    }
+    const result = await runGenerationForRun(claimedRun!, makeFakeModel());
+    expect(result.postsCreated).toBe(0); // nothing stored yet — the real holder hasn't written anything
+    expect(callCounts.angles + callCounts.lessons + callCounts.posts).toBe(0);
   });
 });
