@@ -13,7 +13,7 @@ export const EnvSchema = z.object({
 
   // model channel
   MODEL_CHANNEL: z.enum(["zai", "vertex"]).default("vertex"),
-  MODEL_ID: z.string().min(1).default("glm-4.7"),
+  MODEL_ID: z.string().min(1).default("zai-org/glm-5.2-maas"),
   ZAI_API_KEY: z.string().min(1).optional(),
   ZAI_BASE_URL: z.string().url().default("https://api.z.ai/api/paas/v4"),
   VERTEX_PROJECT: z.string().min(1).optional(),

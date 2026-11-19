@@ -13,7 +13,7 @@ function googleAuth(): GoogleAuth {
 
 /**
  * OpenAI-compatible surface for Model Garden / MaaS models. Note: the `openapi`
- * endpoint lives under v1beta1, and MaaS model ids look like `zai-org/glm-4.7-maas`.
+ * endpoint lives under v1beta1, and MaaS model ids look like `zai-org/glm-5.2-maas`.
  */
 export function chatUrl(project: string, location: string): string {
   const host =
