@@ -18,6 +18,7 @@ export const EnvSchema = z.object({
   ZAI_BASE_URL: z.string().url().default("https://api.z.ai/api/paas/v4"),
   VERTEX_PROJECT: z.string().min(1).optional(),
   VERTEX_LOCATION: z.string().min(1).default("us-central1"),
+  REASONING_EFFORT: z.enum(["low", "high", "max"]).optional(),
 
   // embeddings
   VOYAGE_API_KEY: z.string().min(1).optional(),

@@ -36,8 +36,10 @@ export async function withRetry<T>(
       const retryable = opts.shouldRetry ? opts.shouldRetry(err) : true;
       if (attempt === retries || !retryable) break;
       const delay = Math.round(baseMs * 2 ** attempt + Math.random() * baseMs);
+      const msg = err instanceof Error ? err.message : String(err);
+      const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined;
       logger.warn(`${label}: attempt ${attempt + 1} failed, retrying in ${delay}ms`, {
-        error: err instanceof Error ? err.message : String(err),
+        error: cause ? `${msg} [${cause}]` : msg,
       });
       await new Promise((r) => setTimeout(r, delay));
     } finally {

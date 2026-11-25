@@ -18,6 +18,7 @@ export class ZaiModel implements ContentModel {
       user: args.user,
       temperature: args.temperature ?? 0.8,
       maxTokens: args.maxTokens ?? env.LLM_MAX_TOKENS,
+      extraBody: env.REASONING_EFFORT ? { reasoning_effort: env.REASONING_EFFORT } : undefined,
     });
   }
 }

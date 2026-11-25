@@ -95,6 +95,17 @@ runsRouter.get("/runs/:id", async (req, res) => {
   res.json({ run: withParsedConfig(run), counts, topics: topics.length, posts: posts.length });
 });
 
+runsRouter.post("/runs/:id/retry", async (req, res) => {
+  const run = await requireRun(req.params.id);
+  if (run.status !== "failed") {
+    res.status(409).json({ error: `run status is "${run.status}", only failed runs can be retried` });
+    return;
+  }
+  const { jobId } = await enqueueJob("generate", { runId: run.id });
+  await setRunJobId(run.id, jobId);
+  res.status(202).json({ runId: run.id, jobId });
+});
+
 runsRouter.get("/runs/:id/posts", async (req, res) => {
   const run = await requireRun(req.params.id);
   const { status, approval, includeSuperseded, includeRejected, includePublished } = parseOrThrow(
