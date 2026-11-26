@@ -13,30 +13,42 @@ import { NotFoundError } from "../util/errors.js";
 import { logger } from "../util/logger.js";
 import type { ImageStore, StoredImage } from "./image-store.js";
 
-/** Stores card images in an S3-compatible bucket (MinIO by default). */
+/** Stores card images in an S3-compatible bucket.
+ *  With explicit credentials (S3_ACCESS_KEY + S3_SECRET_KEY): connects to a
+ *  self-hosted endpoint like MinIO. Without them: uses the AWS SDK's default
+ *  credential chain (IAM task role on Fargate, ~/.aws/credentials locally). */
 export class MinioImageStore implements ImageStore {
   private readonly client: S3Client;
   private readonly bucket: string;
   private readonly publicUrlBase: string;
   private readonly publicRead: boolean;
+  private readonly manageBucket: boolean;
   private bucketReady = false;
 
   constructor() {
     const env = loadEnv();
-    if (!env.S3_ENDPOINT || !env.S3_ACCESS_KEY || !env.S3_SECRET_KEY || !env.S3_PUBLIC_URL_BASE) {
-      throw new Error(
-        "S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY and S3_PUBLIC_URL_BASE are required for card storage",
-      );
+    if (!env.S3_PUBLIC_URL_BASE) {
+      throw new Error("S3_PUBLIC_URL_BASE is required for card storage");
     }
+
+    const hasAccessKey = !!env.S3_ACCESS_KEY;
+    const hasSecretKey = !!env.S3_SECRET_KEY;
+    if (hasAccessKey !== hasSecretKey) {
+      throw new Error("S3_ACCESS_KEY and S3_SECRET_KEY must both be set or both be omitted");
+    }
+    const explicitCredentials = hasAccessKey && hasSecretKey;
 
     this.bucket = env.S3_BUCKET;
     this.publicUrlBase = env.S3_PUBLIC_URL_BASE.replace(/\/+$/, "");
     this.publicRead = env.S3_PUBLIC_READ;
+    this.manageBucket = !!env.S3_ENDPOINT;
+
     this.client = new S3Client({
-      endpoint: env.S3_ENDPOINT,
       region: env.S3_REGION,
-      forcePathStyle: env.S3_FORCE_PATH_STYLE,
-      credentials: { accessKeyId: env.S3_ACCESS_KEY, secretAccessKey: env.S3_SECRET_KEY },
+      ...(env.S3_ENDPOINT && { endpoint: env.S3_ENDPOINT, forcePathStyle: env.S3_FORCE_PATH_STYLE }),
+      ...(explicitCredentials && {
+        credentials: { accessKeyId: env.S3_ACCESS_KEY!, secretAccessKey: env.S3_SECRET_KEY! },
+      }),
     });
   }
 
@@ -78,15 +90,17 @@ export class MinioImageStore implements ImageStore {
   private async ensureBucket(): Promise<void> {
     if (this.bucketReady) return;
 
-    try {
-      await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
-    } catch {
-      logger.info("creating storage bucket", { bucket: this.bucket });
-      await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
-    }
+    if (this.manageBucket) {
+      try {
+        await this.client.send(new HeadBucketCommand({ Bucket: this.bucket }));
+      } catch {
+        logger.info("creating storage bucket", { bucket: this.bucket });
+        await this.client.send(new CreateBucketCommand({ Bucket: this.bucket }));
+      }
 
-    if (this.publicRead) {
-      await this.applyPublicReadPolicy();
+      if (this.publicRead) {
+        await this.applyPublicReadPolicy();
+      }
     }
     this.bucketReady = true;
   }
