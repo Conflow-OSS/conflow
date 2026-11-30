@@ -23,6 +23,7 @@ export class MinioImageStore implements ImageStore {
   private readonly publicUrlBase: string;
   private readonly publicRead: boolean;
   private readonly manageBucket: boolean;
+  private readonly pathStyleUrls: boolean;
   private bucketReady = false;
 
   constructor() {
@@ -41,6 +42,7 @@ export class MinioImageStore implements ImageStore {
     this.bucket = env.S3_BUCKET;
     this.publicUrlBase = env.S3_PUBLIC_URL_BASE.replace(/\/+$/, "");
     this.publicRead = env.S3_PUBLIC_READ;
+    this.pathStyleUrls = env.S3_FORCE_PATH_STYLE;
     this.manageBucket = !!env.S3_ENDPOINT;
 
     this.client = new S3Client({
@@ -84,7 +86,10 @@ export class MinioImageStore implements ImageStore {
   }
 
   private urlFor(key: string): string {
-    return `${this.publicUrlBase}/${this.bucket}/${key}`;
+    if (this.pathStyleUrls) {
+      return `${this.publicUrlBase}/${this.bucket}/${key}`;
+    }
+    return `${this.publicUrlBase}/${key}`;
   }
 
   private async ensureBucket(): Promise<void> {
